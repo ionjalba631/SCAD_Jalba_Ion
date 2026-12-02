@@ -1,14 +1,14 @@
 /* USER CODE BEGIN Header */
 /**
   ******************************************************************************
-  * @file    i2c.h
-  * @brief   I2C1 (PB8 SCL / PB9 SDA, 100 kHz) prototypes for INA219.
+  * @file    dma.h
+  * @brief   DMA1 controller initialization prototypes for ADC1 Circular DMA.
   ******************************************************************************
   */
 /* USER CODE END Header */
 
-#ifndef __I2C_H__
-#define __I2C_H__
+#ifndef __DMA_H__
+#define __DMA_H__
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,12 +16,10 @@ extern "C" {
 
 #include "main.h"
 
-extern I2C_HandleTypeDef hi2c1;
-
-void MX_I2C1_Init(void);
+void MX_DMA_Init(void);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* __I2C_H__ */
+#endif /* __DMA_H__ */

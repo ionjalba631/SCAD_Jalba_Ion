@@ -1,0 +1,10 @@
+{
+  "name": "PidController",
+  "version": "1.0.0",
+  "description": "Platform-independent discrete PID controller with filtered derivative-on-measurement, conditional integration anti-windup, bumpless transfer, and IAE tracking.",
+  "keywords": ["pid", "control", "anti-windup", "bumpless", "iae", "embedded"],
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src"
+  }
+}

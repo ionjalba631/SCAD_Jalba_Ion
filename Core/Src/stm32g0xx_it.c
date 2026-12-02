@@ -1,44 +1,37 @@
 /* USER CODE BEGIN Header */
 /**
-  ******************************************************************************
-  * @file    stm32g0xx_it.c
-  * @brief   Interrupt Service Routines for Lab 4:
-  *          - SysTick_Handler
-  *          - TIM3_IRQHandler (synchronous BLANK/XLAT every 4096 GSCLK pulses)
-  *          - TIM6_DAC_LPTIM1_IRQHandler (100 ms INA219 acquisition trigger)
-  *          - USART2_IRQHandler (UART RX interrupt for terminal commands)
-  ******************************************************************************
-  */
+ ******************************************************************************
+ * @file    stm32g0xx_it.c
+ * @brief   Interrupt Service Routines for Lab 5 (PID Light Control).
+ ******************************************************************************
+ */
 /* USER CODE END Header */
 
-#include "stm32g0xx_hal.h"
 #include "stm32g0xx_it.h"
+#include "stm32g0xx_hal.h"
 
-extern TIM_HandleTypeDef  htim3;
-extern TIM_HandleTypeDef  htim6;
+extern DMA_HandleTypeDef hdma_adc1;
+extern TIM_HandleTypeDef htim3;
+extern TIM_HandleTypeDef htim14;
 extern UART_HandleTypeDef huart2;
 
-void NMI_Handler(void) { while (1) {} }
-void HardFault_Handler(void) { while (1) {} }
+void NMI_Handler(void) {
+  while (1) {
+  }
+}
+void HardFault_Handler(void) {
+  while (1) {
+  }
+}
 void SVC_Handler(void) {}
 void PendSV_Handler(void) {}
 
-void SysTick_Handler(void)
-{
-    HAL_IncTick();
-}
+void SysTick_Handler(void) { HAL_IncTick(); }
 
-void TIM3_IRQHandler(void)
-{
-    HAL_TIM_IRQHandler(&htim3);
-}
+void DMA1_Channel1_IRQHandler(void) { HAL_DMA_IRQHandler(&hdma_adc1); }
 
-void TIM6_DAC_LPTIM1_IRQHandler(void)
-{
-    HAL_TIM_IRQHandler(&htim6);
-}
+void TIM3_IRQHandler(void) { HAL_TIM_IRQHandler(&htim3); }
 
-void USART2_IRQHandler(void)
-{
-    HAL_UART_IRQHandler(&huart2);
-}
+void TIM14_IRQHandler(void) { HAL_TIM_IRQHandler(&htim14); }
+
+void USART2_IRQHandler(void) { HAL_UART_IRQHandler(&huart2); }
