@@ -1,0 +1,10 @@
+{
+  "name": "Ina219",
+  "version": "1.0.0",
+  "description": "Platform-independent TI INA219 I2C current/power sensor driver and PWM resistive load power calculation library.",
+  "keywords": ["ina219", "i2c", "power", "current", "pwm", "rms", "stm32"],
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src"
+  }
+}

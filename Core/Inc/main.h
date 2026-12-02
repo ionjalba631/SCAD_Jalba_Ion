@@ -54,6 +54,13 @@ void Error_Handler(void);
 #define TLC_DCPRG_Pin         GPIO_PIN_10   /* D6  -> DCPRG_EXT (Output, fixed LOW)    */
 #define TLC_DCPRG_GPIO_Port   GPIOB
 
+/* I2C1 pins for INA219 (address 0x40, PB8 = SCL, PB9 = SDA) */
+#define INA_I2C_SCL_Pin       GPIO_PIN_8    /* D15 -> INA219 SCL (AF6) */
+#define INA_I2C_SCL_GPIO_Port GPIOB
+
+#define INA_I2C_SDA_Pin       GPIO_PIN_9    /* D14 -> INA219 SDA (AF6) */
+#define INA_I2C_SDA_GPIO_Port GPIOB
+
 #ifdef __cplusplus
 }
 #endif

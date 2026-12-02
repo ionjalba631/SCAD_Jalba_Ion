@@ -2,15 +2,16 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Lab 3 - 16-Channel 12-Bit PWM Control of RGB LED (D1) and
-  *                   White Power LED (LED1) using TI TLC5940 on NUCLEO-G071RB.
+  * @brief          : Lab 4 - Power Measurement of a PWM-Driven Resistive Load
+  *                   (TLC5940 OUT4 -> R_L = 100 Ohm) using INA219 on I2C1.
   *
   * Peripherals:
-  *   - SPI1 (PA5 SCK, PA7 MOSI): 4 MHz Transmit Only Master -> 192-bit GS frame
-  *   - TIM1_CH1 (PA8):           2 MHz continuous PWM (50% duty) -> GSCLK
-  *   - TIM3 (2.05 ms IRQ):       Periodic BLANK pulse + glitch-free XLAT latch
-  *   - PB0 (XLAT), PB1 (BLANK), PB10 (DCPRG=LOW), PB2 (XERR input pull-up)
-  *   - USART2 (PA2/PA3, 115200): Interactive commands + channel/XERR telemetry
+  *   - SPI1 (PA5 SCK, PA7 MOSI): 4 MHz Transmit Only Master -> TLC5940 SIN/SCLK
+  *   - TIM1_CH1 (PA8):           4 MHz continuous PWM (50%) -> GSCLK + TRGO
+  *   - TIM3 (Slave ITR0):        Counts EXACTLY 4096 GSCLK pulses (1.024 ms) -> BLANK/XLAT
+  *   - TIM6 (100 ms IRQ):        Periodic INA219 read & CSV output over USART2
+  *   - I2C1 (PB8 SCL, PB9 SDA):  100 kHz Standard mode -> INA219 (addr 0x40)
+  *   - USART2 (115200, RX IRQ):  Commands: G<val> | M1 | M128 | I0 | RL | RSH | CSV | STOP
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -18,13 +19,14 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "gpio.h"
+#include "i2c.h"
 #include "spi.h"
 #include "tim.h"
 #include "usart.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "light_hal_wrapper.h"
+#include "ina219.h"
 #include "tlc5940.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -34,100 +36,138 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define ANIM_STEP_MS            20U
-#define TELEMETRY_PERIOD_MS     200U
-#define BTN_DEBOUNCE_MS         50U
-#define BTN_LONG_PRESS_MS       1000U
 #define CMD_BUF_SIZE            48U
+#define LOAD_TLC_CHANNEL        TLC5940_CH_EXT  /* OUT4 -> J1 pin 1 -> R_L */
 /* USER CODE END PD */
-
-/* Private typedef -----------------------------------------------------------*/
-/* USER CODE BEGIN PTD */
-typedef enum {
-    APP_MODE_RAINBOW_RGB = 0,
-    APP_MODE_FADE_WHITE  = 1,
-    APP_MODE_MANUAL      = 2
-} App_Mode_t;
-/* USER CODE END PTD */
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN PV */
 static Tlc5940_Handle_t  g_tlc;
-static Button_HAL_t      g_user_btn;
+static Ina219_Handle_t   g_ina;
+static bool              g_ina_online = false;
+
 static volatile uint8_t  g_xlat_pending = 0U;
-static volatile uint32_t g_pwm_cycles   = 0U;
+static volatile uint8_t  g_sample_due   = 0U;
 
-static App_Mode_t g_mode       = APP_MODE_RAINBOW_RGB;
-static uint16_t   g_anim_phase = 0U;
-static bool       g_prev_xerr  = false;
+/* Interrupt-driven UART2 RX line buffer */
+static uint8_t           g_rx_byte = 0U;
+static char              g_rx_buf[CMD_BUF_SIZE];
+static volatile uint32_t g_rx_len = 0U;
+static char              g_cmd_ready_buf[CMD_BUF_SIZE];
+static volatile uint8_t  g_cmd_ready = 0U;
 
-static char     g_cmd_buf[CMD_BUF_SIZE];
-static uint32_t g_cmd_len = 0U;
+/* Experiment parameters */
+static uint16_t g_current_gs   = 2048U;                   /* Default D = 50% */
+static float    g_i0_ma        = INA219_DEFAULT_I0_MA;    /* Measured/nominal I0 at GS=4095 */
+static float    g_r_load_ohm   = INA219_DEFAULT_RL_OHM;   /* R_L = 100 Ohm */
+static float    g_r_shunt_ohm  = INA219_DEFAULT_RSH_OHM;  /* R1 = R010 = 0.010 Ohm */
+static bool     g_csv_enabled  = true;
+static bool     g_single_line  = true;  /* Default: overwrite in place on a single line */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 
 /* USER CODE BEGIN PFP */
-static bool SetRGB(uint16_t r, uint16_t g, uint16_t b);
-static bool SetWhite(uint16_t level);
+static bool TLC_SetGS(uint8_t channel, uint16_t value);
 static void Uart_Print(const char *msg);
-static void Print_Status(const char *tag);
-static void Run_DemoAnimation(void);
-static void Uart_PollCommand(void);
+static void Print_CsvHeader(void);
+static void I2C1_ScanBus(void);
+static void Process_Command(char *line);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
 /* -------------------------------------------------------------------------- */
-/* STM32 HAL Callbacks for TLC5940 Driver                                     */
+/* STM32 HAL Callbacks for TLC5940 (SPI1 + TIM3 synchronous BLANK/XLAT)       */
 /* -------------------------------------------------------------------------- */
 
 static bool Stm32_Tlc_SpiTx(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
-
-    /* Wait until any previous latched frame is consumed by TIM3 ISR (max 5 ms) */
     uint32_t start_ms = HAL_GetTick();
     while (g_xlat_pending != 0U)
     {
-        if ((HAL_GetTick() - start_ms) >= 5U)
-        {
-            break;
-        }
+        if ((HAL_GetTick() - start_ms) >= 5U) break;
     }
-
     return (HAL_SPI_Transmit(&hspi1, (uint8_t *)data, (uint16_t)len, 50U) == HAL_OK);
 }
 
 static void Stm32_Tlc_RequestLatch(void *ctx)
 {
     (void)ctx;
-    /* Flag TIM3 ISR to pulse XLAT cleanly while BLANK is HIGH */
     g_xlat_pending = 1U;
 }
 
 static bool Stm32_Tlc_ReadXerrFault(void *ctx)
 {
     (void)ctx;
-    /* XERR is open-drain active-LOW (with internal pull-up on PB2) */
     return (HAL_GPIO_ReadPin(TLC_XERR_GPIO_Port, TLC_XERR_Pin) == GPIO_PIN_RESET);
 }
 
 /**
- * @brief TIM3 Update ISR (every 2.05 ms -> ~488 Hz):
- *        Resets TLC5940 12-bit PWM counter via BLANK HIGH -> LOW and latches
- *        any pending 192-bit SPI frame safely during BLANK HIGH.
+ * @brief Set single channel grayscale (all other channels = 0) and apply to TLC5940.
  */
+static bool TLC_SetGS(uint8_t channel, uint16_t value)
+{
+    if (value > TLC5940_MAX_GS) value = TLC5940_MAX_GS;
+    for (uint8_t ch = 0U; ch < TLC5940_NUM_CHANNELS; ch++)
+    {
+        (void)Tlc5940_SetChannel(&g_tlc, ch, (ch == channel) ? value : 0U);
+    }
+    g_current_gs = value;
+    return Tlc5940_Update(&g_tlc);
+}
+
+/* -------------------------------------------------------------------------- */
+/* STM32 HAL Callbacks for INA219 (I2C1 16-bit MSB-first)                     */
+/* -------------------------------------------------------------------------- */
+
+static bool Stm32_Ina_WriteReg16(void *ctx, uint8_t addr7, uint8_t reg, uint16_t value)
+{
+    (void)ctx;
+    uint8_t buf[2];
+    buf[0] = (uint8_t)((value >> 8U) & 0xFFU); /* MSB first */
+    buf[1] = (uint8_t)(value & 0xFFU);
+    return (HAL_I2C_Mem_Write(&hi2c1,
+                              (uint16_t)(addr7 << 1U),
+                              reg,
+                              I2C_MEMADD_SIZE_8BIT,
+                              buf,
+                              2U,
+                              50U) == HAL_OK);
+}
+
+static bool Stm32_Ina_ReadReg16(void *ctx, uint8_t addr7, uint8_t reg, uint16_t *value)
+{
+    (void)ctx;
+    uint8_t buf[2] = {0};
+    if (HAL_I2C_Mem_Read(&hi2c1,
+                         (uint16_t)(addr7 << 1U),
+                         reg,
+                         I2C_MEMADD_SIZE_8BIT,
+                         buf,
+                         2U,
+                         50U) != HAL_OK)
+    {
+        return false;
+    }
+    *value = (uint16_t)(((uint16_t)buf[0] << 8U) | (uint16_t)buf[1]);
+    return true;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Timer & UART Interrupt Callbacks                                           */
+/* -------------------------------------------------------------------------- */
+
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == TIM3)
     {
-        /* 1. Force all outputs OFF and reset internal 12-bit grayscale counter */
+        /* Synchronous BLANK after EXACTLY 4096 GSCLK pulses (1.024 ms @ 4 MHz) */
         HAL_GPIO_WritePin(TLC_BLANK_GPIO_Port, TLC_BLANK_Pin, GPIO_PIN_SET);
 
-        /* 2. If new SPI frame was shifted in, pulse XLAT while BLANK is HIGH */
         if (g_xlat_pending != 0U)
         {
             HAL_GPIO_WritePin(TLC_XLAT_GPIO_Port, TLC_XLAT_Pin, GPIO_PIN_SET);
@@ -137,28 +177,49 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
             g_xlat_pending = 0U;
         }
 
-        /* 3. Release BLANK to begin the next 4096-step GSCLK PWM cycle */
         HAL_GPIO_WritePin(TLC_BLANK_GPIO_Port, TLC_BLANK_Pin, GPIO_PIN_RESET);
-        g_pwm_cycles++;
+    }
+    else if (htim->Instance == TIM6)
+    {
+        /* 100 ms periodic trigger for INA219 measurement & CSV telemetry */
+        g_sample_due = 1U;
+    }
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2)
+    {
+        uint8_t ch = g_rx_byte;
+
+        if ((ch == '\r') || (ch == '\n'))
+        {
+            if ((g_rx_len > 0U) && (g_cmd_ready == 0U))
+            {
+                g_rx_buf[g_rx_len] = '\0';
+                memcpy(g_cmd_ready_buf, g_rx_buf, g_rx_len + 1U);
+                g_cmd_ready = 1U;
+            }
+            g_rx_len = 0U;
+        }
+        else if ((ch == '\b') || (ch == 0x7FU))
+        {
+            if (g_rx_len > 0U) g_rx_len--;
+        }
+        else if ((ch >= 0x20U) && (ch <= 0x7EU))
+        {
+            if (g_rx_len < (CMD_BUF_SIZE - 1U))
+            {
+                g_rx_buf[g_rx_len++] = (char)ch;
+            }
+        }
+
+        (void)HAL_UART_Receive_IT(&huart2, &g_rx_byte, 1U);
     }
 }
 
 /* -------------------------------------------------------------------------- */
-/* High-level API requested by Lab 3: SetRGB() and SetWhite()                 */
-/* -------------------------------------------------------------------------- */
-
-static bool SetRGB(uint16_t r, uint16_t g, uint16_t b)
-{
-    return Tlc5940_SetRGB(&g_tlc, r, g, b);
-}
-
-static bool SetWhite(uint16_t level)
-{
-    return Tlc5940_SetWhite(&g_tlc, level);
-}
-
-/* -------------------------------------------------------------------------- */
-/* UART Telemetry & Interactive Command Parser                                */
+/* UART Output & Command Handling                                             */
 /* -------------------------------------------------------------------------- */
 
 static void Uart_Print(const char *msg)
@@ -169,171 +230,172 @@ static void Uart_Print(const char *msg)
     }
 }
 
-static const char *Mode_ToString(App_Mode_t mode)
+static void Print_CsvHeader(void)
 {
-    switch (mode)
-    {
-        case APP_MODE_RAINBOW_RGB: return "RAINBOW_RGB";
-        case APP_MODE_FADE_WHITE:  return "FADE_WHITE";
-        default:                   return "MANUAL";
-    }
+    Uart_Print("time_ms,GS,D,Vshunt_mV,Vbus_V,Imed_mA,P_ina_mW,P_RL_mW,P_naiv_mW,P_teor_mW,mode\r\n");
 }
 
-static void Print_Status(const char *tag)
+static void I2C1_ScanBus(void)
 {
-    uint16_t r = Tlc5940_GetChannel(&g_tlc, TLC5940_CH_RED);
-    uint16_t g = Tlc5940_GetChannel(&g_tlc, TLC5940_CH_GREEN);
-    uint16_t b = Tlc5940_GetChannel(&g_tlc, TLC5940_CH_BLUE);
-    uint16_t w = Tlc5940_GetChannel(&g_tlc, TLC5940_CH_WHITE);
-    bool fault = Tlc5940_HasError(&g_tlc);
+    (void)HAL_I2C_DeInit(&hi2c1);
+    MX_I2C1_Init();
 
-    char buf[192];
-    (void)snprintf(buf,
-                   sizeof(buf),
-                   "\r[TLC5940] %-12s | Mode:%-11s | RGB=(%4u,%4u,%4u) | White=%4u (%4.1f mA) | XERR:%-11s",
-                   (tag != NULL) ? tag : "STAT",
-                   Mode_ToString(g_mode),
-                   (unsigned)r, (unsigned)g, (unsigned)b,
-                   (unsigned)w,
-                   (double)Tlc5940_ComputeChannelCurrentMa(w, TLC5940_IREF_KOHM_DEFAULT),
-                   fault ? "FAULT(LOW)!" : "OK");
-    Uart_Print(buf);
+    GPIO_PinState scl = HAL_GPIO_ReadPin(INA_I2C_SCL_GPIO_Port, INA_I2C_SCL_Pin);
+    GPIO_PinState sda = HAL_GPIO_ReadPin(INA_I2C_SDA_GPIO_Port, INA_I2C_SDA_Pin);
+    char msg[128];
+    (void)snprintf(msg, sizeof(msg),
+                   "# I2C1 scan (PB8_SCL=%d, PB9_SDA=%d): ",
+                   (scl == GPIO_PIN_SET) ? 1 : 0,
+                   (sda == GPIO_PIN_SET) ? 1 : 0);
+    Uart_Print(msg);
+
+    uint8_t found = 0U;
+    for (uint8_t addr = 0x08U; addr <= 0x77U; addr++)
+    {
+        if (HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)(addr << 1U), 2U, 20U) == HAL_OK)
+        {
+            (void)snprintf(msg, sizeof(msg), "0x%02X ", (unsigned)addr);
+            Uart_Print(msg);
+            found++;
+            if ((addr >= 0x40U) && (addr <= 0x4FU))
+            {
+                g_ina.addr7 = addr;
+            }
+        }
+    }
+    if (found == 0U)
+    {
+        Uart_Print("NONE");
+    }
+    Uart_Print("\r\n");
 }
 
-static void Run_DemoAnimation(void)
-{
-    if (g_mode == APP_MODE_FADE_WHITE)
-    {
-        /* Smooth triangle wave 0 -> 4095 -> 0 on LED1 (OUT3) */
-        uint16_t step = g_anim_phase % 256U;
-        uint16_t level = (step < 128U) ? (uint16_t)(step * 32U) : (uint16_t)((255U - step) * 32U);
-        if (level > TLC5940_MAX_GS) level = TLC5940_MAX_GS;
-
-        (void)Tlc5940_SetChannel(&g_tlc, TLC5940_CH_RED,   0U);
-        (void)Tlc5940_SetChannel(&g_tlc, TLC5940_CH_GREEN, 0U);
-        (void)Tlc5940_SetChannel(&g_tlc, TLC5940_CH_BLUE,  0U);
-        (void)SetWhite(level);
-        g_anim_phase++;
-    }
-    else if (g_mode == APP_MODE_RAINBOW_RGB)
-    {
-        /* 3-sector RGB color wheel (R -> G -> B -> R) on D1 (OUT2/OUT1/OUT0) */
-        uint16_t pos = g_anim_phase % 384U;
-        uint16_t r = 0U, g = 0U, b = 0U;
-
-        if (pos < 128U)
-        {
-            r = (uint16_t)((127U - pos) * 32U);
-            g = (uint16_t)(pos * 32U);
-        }
-        else if (pos < 256U)
-        {
-            uint16_t p = (uint16_t)(pos - 128U);
-            g = (uint16_t)((127U - p) * 32U);
-            b = (uint16_t)(p * 32U);
-        }
-        else
-        {
-            uint16_t p = (uint16_t)(pos - 256U);
-            b = (uint16_t)((127U - p) * 32U);
-            r = (uint16_t)(p * 32U);
-        }
-
-        (void)Tlc5940_SetChannel(&g_tlc, TLC5940_CH_WHITE, 0U);
-        (void)SetRGB(r, g, b);
-        g_anim_phase++;
-    }
-}
-
-static void Uart_ExecuteLine(char *line)
+static void Process_Command(char *line)
 {
     char *cmd = line;
     while ((*cmd == ' ') || (*cmd == '\t')) cmd++;
     size_t len = strlen(cmd);
     while ((len > 0U) && ((cmd[len - 1U] == ' ') || (cmd[len - 1U] == '\t'))) cmd[--len] = '\0';
-    for (size_t i = 0U; i < len; i++) cmd[i] = (char)tolower((unsigned char)cmd[i]);
+    for (size_t i = 0U; i < len; i++) cmd[i] = (char)toupper((unsigned char)cmd[i]);
     if (len == 0U) return;
 
-    unsigned int v1 = 0U, v2 = 0U, v3 = 0U;
+    unsigned int uval = 0U;
+    float fval = 0.0f;
+    char msg[128];
 
-    if (sscanf(cmd, "rgb %u %u %u", &v1, &v2, &v3) == 3)
+    if ((cmd[0] == 'G') && (sscanf(cmd + 1, "%u", &uval) == 1))
     {
-        g_mode = APP_MODE_MANUAL;
-        (void)SetRGB((uint16_t)v1, (uint16_t)v2, (uint16_t)v3);
-        Print_Status("CMD rgb");
+        if (uval > TLC5940_MAX_GS) uval = TLC5940_MAX_GS;
+        (void)TLC_SetGS(LOAD_TLC_CHANNEL, (uint16_t)uval);
+        (void)snprintf(msg, sizeof(msg),
+                       "# OUT4 GS=%u (D=%.4f)\r\n",
+                       (unsigned)g_current_gs,
+                       (double)((float)g_current_gs / 4096.0f));
+        Uart_Print(msg);
     }
-    else if (sscanf(cmd, "white %u", &v1) == 1)
+    else if (strcmp(cmd, "M1") == 0)
     {
-        g_mode = APP_MODE_MANUAL;
-        (void)SetWhite((uint16_t)v1);
-        Print_Status("CMD white");
+        g_ina_online = INA219_SetMode(&g_ina, INA219_MODE_M1);
+        Uart_Print(g_ina_online
+                       ? "# INA219 Mode = M1 (12-bit single, ~532 us, cfg=0x019F)\r\n"
+                       : "# Mode M1 selectat (INA219 I2C offline!)\r\n");
     }
-    else if (strcmp(cmd, "fade") == 0)
+    else if (strcmp(cmd, "M128") == 0)
     {
-        g_mode = APP_MODE_FADE_WHITE;
-        g_anim_phase = 0U;
-        Print_Status("MODE fade");
+        g_ina_online = INA219_SetMode(&g_ina, INA219_MODE_M128);
+        Uart_Print(g_ina_online
+                       ? "# INA219 Mode = M128 (128-sample avg, ~68.1 ms, cfg=0x07FF)\r\n"
+                       : "# Mode M128 selectat (INA219 I2C offline!)\r\n");
     }
-    else if (strcmp(cmd, "rainbow") == 0)
+    else if (strcmp(cmd, "I0") == 0)
     {
-        g_mode = APP_MODE_RAINBOW_RGB;
-        g_anim_phase = 0U;
-        Print_Status("MODE rainbow");
+        /* Measure I0 at GS=4095 in M128 mode */
+        (void)TLC_SetGS(LOAD_TLC_CHANNEL, 4095U);
+        (void)INA219_SetMode(&g_ina, INA219_MODE_M128);
+        HAL_Delay(150U);
+
+        Ina219_Reading_t r;
+        if (INA219_ReadAll(&g_ina, &r) && (r.current_ma > 0.5f))
+        {
+            g_ina_online = true;
+            g_i0_ma = r.current_ma;
+            (void)snprintf(msg, sizeof(msg),
+                           "# I0 calibrat la GS=4095: I0 = %.2f mA (teoretic 19.53 mA)\r\n",
+                           (double)g_i0_ma);
+            Uart_Print(msg);
+        }
+        else
+        {
+            Uart_Print("# Nu s-a putut citi I0 de la INA219 (verificati I2C/sarcina 5V).\r\n");
+        }
     }
-    else if (strcmp(cmd, "off") == 0)
+    else if (sscanf(cmd, "I0 %f", &fval) == 1)
     {
-        g_mode = APP_MODE_MANUAL;
-        (void)Tlc5940_SetAllOff(&g_tlc);
-        Print_Status("CMD off");
+        if (fval > 0.1f)
+        {
+            g_i0_ma = fval;
+            (void)snprintf(msg, sizeof(msg), "# I0 setat manual: %.2f mA\r\n", (double)g_i0_ma);
+            Uart_Print(msg);
+        }
     }
-    else if (strcmp(cmd, "status") == 0)
+    else if (sscanf(cmd, "RL %f", &fval) == 1)
     {
-        Print_Status("STATUS");
+        if (fval > 0.1f)
+        {
+            g_r_load_ohm = fval;
+            (void)snprintf(msg, sizeof(msg), "# RL setat: %.2f Ohm\r\n", (double)g_r_load_ohm);
+            Uart_Print(msg);
+        }
     }
-    else if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
+    else if (sscanf(cmd, "RSH %f", &fval) == 1)
     {
-        Uart_Print("Comenzi (0..4095): rgb <r> <g> <b> | white <val> | fade | rainbow | off | status\r\n");
+        if (fval > 0.0001f)
+        {
+            g_r_shunt_ohm = fval;
+            g_ina_online = INA219_Init(&g_ina, &g_ina.hw, INA219_ADDR_7BIT_DEFAULT,
+                                       g_r_shunt_ohm, INA219_DEFAULT_I_LSB_A, g_ina.mode);
+            (void)snprintf(msg, sizeof(msg), "# RSH=%.4f Ohm -> Cal=%u\r\n",
+                           (double)g_r_shunt_ohm, (unsigned)g_ina.cal_reg);
+            Uart_Print(msg);
+        }
+    }
+    else if (strcmp(cmd, "CSV") == 0)
+    {
+        g_csv_enabled = true;
+        g_single_line = true;
+        Print_CsvHeader();
+    }
+    else if (strcmp(cmd, "LOG") == 0)
+    {
+        g_csv_enabled = true;
+        g_single_line = false;
+        Uart_Print("# Mod LOG CSV multi-linie activat (pentru captura 100 citiri M1).\r\n");
+        Print_CsvHeader();
+    }
+    else if (strcmp(cmd, "LIVE") == 0)
+    {
+        g_csv_enabled = true;
+        g_single_line = true;
+        Print_CsvHeader();
+    }
+    else if (strcmp(cmd, "SCAN") == 0)
+    {
+        I2C1_ScanBus();
+        g_ina_online = INA219_Init(&g_ina, &g_ina.hw, g_ina.addr7,
+                                   g_r_shunt_ohm, INA219_DEFAULT_I_LSB_A, g_ina.mode);
+    }
+    else if (strcmp(cmd, "STOP") == 0)
+    {
+        g_csv_enabled = false;
+        Uart_Print("# Afisare oprita. Scrie 'LIVE' sau 'LOG' pentru reluare.\r\n");
+    }
+    else if ((strcmp(cmd, "HELP") == 0) || (strcmp(cmd, "?") == 0))
+    {
+        Uart_Print("# Comenzi: G<0..4095> | M1 | M128 | I0 | RL <ohm> | RSH <ohm> | LIVE | LOG | STOP\r\n");
     }
     else
     {
-        Uart_Print("[ERR] Comanda necunoscuta. Scrie 'help' pentru lista de comenzi.\r\n");
-    }
-}
-
-static void Uart_PollCommand(void)
-{
-    uint8_t ch = 0U;
-
-    if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_ORE) != RESET)
-    {
-        __HAL_UART_CLEAR_OREFLAG(&huart2);
-    }
-    if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_RXNE) == RESET)
-    {
-        return;
-    }
-    if (HAL_UART_Receive(&huart2, &ch, 1U, 10U) != HAL_OK)
-    {
-        return;
-    }
-
-    if ((ch == '\r') || (ch == '\n'))
-    {
-        if (g_cmd_len > 0U)
-        {
-            g_cmd_buf[g_cmd_len] = '\0';
-            Uart_Print("\r\n");
-            Uart_ExecuteLine(g_cmd_buf);
-            g_cmd_len = 0U;
-        }
-    }
-    else if ((ch == '\b') || (ch == 0x7FU))
-    {
-        if (g_cmd_len > 0U) g_cmd_len--;
-    }
-    else if ((ch >= 0x20U) && (ch <= 0x7EU))
-    {
-        if (g_cmd_len < (CMD_BUF_SIZE - 1U)) g_cmd_buf[g_cmd_len++] = (char)ch;
+        Uart_Print("# Comanda necunoscuta. Scrie 'HELP'.\r\n");
     }
 }
 
@@ -351,119 +413,142 @@ int main(void)
     /* 1. Initialize all configured peripherals */
     MX_GPIO_Init();
     MX_SPI1_Init();
+    MX_I2C1_Init();
     MX_TIM1_Init();
     MX_TIM3_Init();
+    MX_TIM6_Init();
     MX_USART2_UART_Init();
 
     /* USER CODE BEGIN 2 */
-    /* Keep DCPRG fixed LOW (default maximum EEPROM dot-correction) */
+    /* Keep DCPRG fixed LOW (EEPROM default max dot-correction) */
     HAL_GPIO_WritePin(TLC_DCPRG_GPIO_Port, TLC_DCPRG_Pin, GPIO_PIN_RESET);
 
-    /* 2. Start continuous 2 MHz GSCLK PWM on TIM1_CH1 (PA8) immediately */
-    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK)
-    {
-        Error_Handler();
-    }
+    /* 2. Start TIM3 (Slave ITR0, 4096 pulses) BEFORE TIM1 (Master 4 MHz GSCLK) */
+    if (HAL_TIM_Base_Start_IT(&htim3) != HAL_OK) Error_Handler();
+    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
 
-    /* 3. Start TIM3 periodic BLANK/XLAT refresh timer (2.05 ms -> ~488 Hz) */
-    if (HAL_TIM_Base_Start_IT(&htim3) != HAL_OK)
-    {
-        Error_Handler();
-    }
-
-    /* 4. Initialize TLC5940 driver library with STM32 HAL callbacks */
+    /* 3. Initialize TLC5940 driver and set OUT4 to initial GS = 2048 (D = 50%) */
     Tlc5940_Hw_t tlc_hw = {
         .spi_transmit    = Stm32_Tlc_SpiTx,
         .request_latch   = Stm32_Tlc_RequestLatch,
         .read_xerr_fault = Stm32_Tlc_ReadXerrFault,
         .ctx             = NULL
     };
+    if (!Tlc5940_Init(&g_tlc, &tlc_hw)) Error_Handler();
+    (void)TLC_SetGS(LOAD_TLC_CHANNEL, g_current_gs);
 
-    if (!Tlc5940_Init(&g_tlc, &tlc_hw))
+    /* 4. Initialize INA219 on I2C1 (addr 0x40, R1=0.010 Ohm, I_LSB=0.1 mA, M128) */
+    Ina219_Hw_t ina_hw = {
+        .i2c_write_reg16 = Stm32_Ina_WriteReg16,
+        .i2c_read_reg16  = Stm32_Ina_ReadReg16,
+        .ctx             = NULL
+    };
+    g_ina_online = INA219_Init(&g_ina,
+                               &ina_hw,
+                               INA219_ADDR_7BIT_DEFAULT,
+                               g_r_shunt_ohm,
+                               INA219_DEFAULT_I_LSB_A,
+                               INA219_MODE_M128);
+
+    /* 5. Start USART2 RX interrupt and TIM6 100 ms acquisition timer */
+    (void)HAL_UART_Receive_IT(&huart2, &g_rx_byte, 1U);
+    if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) Error_Handler();
+
+    Uart_Print("\r\n# ======================================================================\r\n");
+    Uart_Print("# Lab 4: Masurarea puterii PWM (TLC5940 OUT4 + INA219 I2C1 @ 0x40)\r\n");
+    Uart_Print("# GSCLK: 4 MHz (T_PWM = 1.024 ms / 976.6 Hz) | R_SH=0.010 Ohm | R_L=100 Ohm\r\n");
     {
-        Error_Handler();
+        char info[128];
+        (void)snprintf(info, sizeof(info),
+                       "# INA219: %s | Cal=%u | I0=%.2f mA | Comenzi: G<val>, M1, M128, I0, STOP, CSV\r\n",
+                       g_ina_online ? "ONLINE (0x40)" : "OFFLINE (verificati PB8/PB9 & SDA2/SCL2)",
+                       (unsigned)g_ina.cal_reg,
+                       (double)g_i0_ma);
+        Uart_Print(info);
     }
-
-    Button_HAL_Init(&g_user_btn,
-                    USER_BTN_GPIO_Port,
-                    USER_BTN_Pin,
-                    true,
-                    BTN_DEBOUNCE_MS,
-                    BTN_LONG_PRESS_MS);
-
-    Uart_Print("\r\n================================================================\r\n");
-    Uart_Print(" Lab 3: Control LED Alb (LED1) & RGB (D1) cu driver TLC5940\r\n");
-    Uart_Print(" SPI1: PA5(SCK)/PA7(MOSI) | GSCLK: PA8(2MHz) | BLANK: PB1\r\n");
-    Uart_Print(" XLAT: PB0 | DCPRG: PB10(LOW) | XERR: PB2(PU) | Imax=19.55 mA\r\n");
-    Uart_Print(" UART (115200): rgb <r> <g> <b> | white <v> | fade | rainbow | off\r\n");
-    Uart_Print(" Buton B1: apasare scurta schimba modul (RAINBOW / FADE / OFF)\r\n");
-    Uart_Print("================================================================\r\n");
-
-    Print_Status("INIT");
-
-    uint32_t last_anim_ms = HAL_GetTick();
-    uint32_t last_tel_ms  = HAL_GetTick();
+    Uart_Print("# ======================================================================\r\n");
+    Print_CsvHeader();
     /* USER CODE END 2 */
 
     /* Infinite loop */
     /* USER CODE BEGIN WHILE */
     while (1)
     {
-        uint32_t now_ms = HAL_GetTick();
-
-        /* Update fade / rainbow animations every 20 ms */
-        if ((now_ms - last_anim_ms) >= ANIM_STEP_MS)
+        /* Handle UART command received via interrupt */
+        if (g_cmd_ready != 0U)
         {
-            last_anim_ms = now_ms;
-            Run_DemoAnimation();
+            char local_cmd[CMD_BUF_SIZE];
+            memcpy(local_cmd, g_cmd_ready_buf, sizeof(local_cmd));
+            g_cmd_ready = 0U;
+            Uart_Print("\r\n");
+            Process_Command(local_cmd);
         }
 
-        /* Monitor XERR fault pin (PB2, active-LOW) */
-        bool curr_xerr = Tlc5940_HasError(&g_tlc);
-        if (curr_xerr && !g_prev_xerr)
+        /* 100 ms periodic measurement triggered by TIM6 */
+        if (g_sample_due != 0U)
         {
-            Uart_Print("\r\n[WARN] XERR activ (LOW): posibil LED defect (open/short) sau supraincalzire!\r\n");
-        }
-        g_prev_xerr = curr_xerr;
+            g_sample_due = 0U;
 
-        /* Periodic single-line in-place UART telemetry (paused while user is typing) */
-        if ((g_cmd_len == 0U) && ((now_ms - last_tel_ms) >= TELEMETRY_PERIOD_MS))
-        {
-            last_tel_ms = now_ms;
-            Print_Status("LIVE");
-        }
-
-        /* USER button B1 cycles modes: RAINBOW_RGB -> FADE_WHITE -> MANUAL(OFF) */
-        Button_Event_t btn_evt = Button_HAL_Update(&g_user_btn);
-        if (btn_evt == BTN_EVENT_SHORT_PRESS)
-        {
-            if (g_mode == APP_MODE_RAINBOW_RGB)
+            if (g_csv_enabled && (!g_single_line || (g_rx_len == 0U)))
             {
-                g_mode = APP_MODE_FADE_WHITE;
-                g_anim_phase = 0U;
-            }
-            else if (g_mode == APP_MODE_FADE_WHITE)
-            {
-                g_mode = APP_MODE_MANUAL;
-                (void)Tlc5940_SetAllOff(&g_tlc);
-            }
-            else
-            {
-                g_mode = APP_MODE_RAINBOW_RGB;
-                g_anim_phase = 0U;
-            }
-            Print_Status("BTN");
-        }
+                Ina219_Reading_t rd;
+                Ina219_PwmPower_t pw;
+                char line[192];
+                const char *mode_str = (g_ina.mode == INA219_MODE_M1) ? "M1  " : "M128";
+                const char *eol      = g_single_line ? "   " : "\r\n";
+                const char *prefix   = g_single_line ? "\r" : "";
+                uint32_t t_ms = HAL_GetTick();
 
-        /* Process UART terminal commands */
-        Uart_PollCommand();
+                if (!g_ina_online)
+                {
+                    (void)HAL_I2C_DeInit(&hi2c1);
+                    MX_I2C1_Init();
+                    g_ina_online = INA219_Init(&g_ina, &ina_hw, g_ina.addr7,
+                                               g_r_shunt_ohm, INA219_DEFAULT_I_LSB_A, g_ina.mode);
+                }
+
+                if (g_ina_online && INA219_ReadAll(&g_ina, &rd))
+                {
+                    INA219_ComputePwmPower(g_current_gs, rd.current_ma, g_i0_ma, g_r_load_ohm, &pw);
+                    (void)snprintf(line, sizeof(line),
+                                   "%s%7lu,%4u,%.4f,%6.3f,%5.3f,%6.2f,%6.2f,%6.2f,%6.2f,%6.2f,%s%s",
+                                   prefix,
+                                   (unsigned long)t_ms,
+                                   (unsigned)g_current_gs,
+                                   (double)pw.duty_cycle,
+                                   (double)rd.v_shunt_mv,
+                                   (double)rd.v_bus_v,
+                                   (double)rd.current_ma,
+                                   (double)rd.power_mw,
+                                   (double)pw.p_rl_mw,
+                                   (double)pw.p_naiv_mw,
+                                   (double)pw.p_teor_mw,
+                                   mode_str,
+                                   eol);
+                }
+                else
+                {
+                    g_ina_online = false;
+                    INA219_ComputePwmPower(g_current_gs, 0.0f, g_i0_ma, g_r_load_ohm, &pw);
+                    (void)snprintf(line, sizeof(line),
+                                   "%s%7lu,%4u,%.4f,  NACK, NACK,  NACK,  NACK,  NACK,  NACK,%6.2f,%s%s",
+                                   prefix,
+                                   (unsigned long)t_ms,
+                                   (unsigned)g_current_gs,
+                                   (double)pw.duty_cycle,
+                                   (double)pw.p_teor_mw,
+                                   mode_str,
+                                   eol);
+                }
+                Uart_Print(line);
+            }
+        }
     }
     /* USER CODE END WHILE */
 }
 
 /**
   * @brief System Clock Configuration (64 MHz SYSCLK from HSI16 + PLL)
-  * @retval None
   */
 void SystemClock_Config(void)
 {
@@ -483,35 +568,21 @@ void SystemClock_Config(void)
     RCC_OscInitStruct.PLL.PLLP            = RCC_PLLP_DIV2;
     RCC_OscInitStruct.PLL.PLLQ            = RCC_PLLQ_DIV2;
     RCC_OscInitStruct.PLL.PLLR            = RCC_PLLR_DIV2;
-    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
-    {
-        Error_Handler();
-    }
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) Error_Handler();
 
-    RCC_ClkInitStruct.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK
-                                     | RCC_CLOCKTYPE_PCLK1;
+    RCC_ClkInitStruct.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1;
     RCC_ClkInitStruct.SYSCLKSource   = RCC_SYSCLKSOURCE_PLLCLK;
     RCC_ClkInitStruct.AHBCLKDivider  = RCC_SYSCLK_DIV1;
     RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
-
-    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
-    {
-        Error_Handler();
-    }
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK) Error_Handler();
 }
 
 void Error_Handler(void)
 {
     __disable_irq();
-    while (1)
-    {
-    }
+    while (1) {}
 }
 
 #ifdef USE_FULL_ASSERT
-void assert_failed(uint8_t *file, uint32_t line)
-{
-    (void)file;
-    (void)line;
-}
+void assert_failed(uint8_t *file, uint32_t line) { (void)file; (void)line; }
 #endif

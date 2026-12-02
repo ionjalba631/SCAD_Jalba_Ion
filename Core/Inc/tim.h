@@ -2,8 +2,8 @@
 /**
   ******************************************************************************
   * @file    tim.h
-  * @brief   TIM1 (2 MHz PWM GSCLK on PA8) and TIM3 (2.05 ms BLANK/XLAT refresh)
-  *          prototypes.
+  * @brief   TIM1 (4 MHz GSCLK + TRGO), TIM3 (Slave ITR0 = 4096 pulses -> BLANK),
+  *          and TIM6 (100 ms periodic INA219 acquisition) prototypes.
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -19,9 +19,11 @@ extern "C" {
 
 extern TIM_HandleTypeDef htim1;
 extern TIM_HandleTypeDef htim3;
+extern TIM_HandleTypeDef htim6;
 
 void MX_TIM1_Init(void);
 void MX_TIM3_Init(void);
+void MX_TIM6_Init(void);
 
 #ifdef __cplusplus
 }

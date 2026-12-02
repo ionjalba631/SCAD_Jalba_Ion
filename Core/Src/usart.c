@@ -63,6 +63,10 @@ void HAL_UART_MspInit(UART_HandleTypeDef *uartHandle)
         GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_LOW;
         GPIO_InitStruct.Alternate = GPIO_AF1_USART2;
         HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+        /* Enable USART2 RX interrupt (requested by Lab 4) */
+        HAL_NVIC_SetPriority(USART2_IRQn, 2, 0);
+        HAL_NVIC_EnableIRQ(USART2_IRQn);
     }
 }
 
@@ -72,5 +76,6 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef *uartHandle)
     {
         __HAL_RCC_USART2_CLK_DISABLE();
         HAL_GPIO_DeInit(GPIOA, USART2_TX_Pin | USART2_RX_Pin);
+        HAL_NVIC_DisableIRQ(USART2_IRQn);
     }
 }
