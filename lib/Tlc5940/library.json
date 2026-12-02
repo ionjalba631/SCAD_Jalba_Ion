@@ -1,0 +1,10 @@
+{
+  "name": "Tlc5940",
+  "version": "1.0.0",
+  "description": "Platform-independent 16-channel 12-bit PWM driver library for TI TLC5940 (RGB + White power LED control).",
+  "keywords": ["tlc5940", "pwm", "led", "rgb", "spi", "stm32"],
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src"
+  }
+}

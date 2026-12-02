@@ -2,10 +2,15 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body - Open-loop ON/OFF Light Actuator Control
-  *                   on NUCLEO-G071RB (STM32G071RBT6) via UART terminal commands
-  *                   ("on" / "off") and USER button, using the platform-independent
-  *                   LightActuator library and an STM32 HAL wrapper.
+  * @brief          : Lab 3 - 16-Channel 12-Bit PWM Control of RGB LED (D1) and
+  *                   White Power LED (LED1) using TI TLC5940 on NUCLEO-G071RB.
+  *
+  * Peripherals:
+  *   - SPI1 (PA5 SCK, PA7 MOSI): 4 MHz Transmit Only Master -> 192-bit GS frame
+  *   - TIM1_CH1 (PA8):           2 MHz continuous PWM (50% duty) -> GSCLK
+  *   - TIM3 (2.05 ms IRQ):       Periodic BLANK pulse + glitch-free XLAT latch
+  *   - PB0 (XLAT), PB1 (BLANK), PB10 (DCPRG=LOW), PB2 (XERR input pull-up)
+  *   - USART2 (PA2/PA3, 115200): Interactive commands + channel/XERR telemetry
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -13,34 +18,48 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "gpio.h"
+#include "spi.h"
+#include "tim.h"
 #include "usart.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "light_actuator.h"
 #include "light_hal_wrapper.h"
+#include "tlc5940.h"
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 /* USER CODE END Includes */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define ANIM_STEP_MS            20U
+#define TELEMETRY_PERIOD_MS     200U
 #define BTN_DEBOUNCE_MS         50U
 #define BTN_LONG_PRESS_MS       1000U
-#define AUTO_CYCLE_ON_MS        1000U
-#define AUTO_CYCLE_OFF_MS       1000U
-#define PULSE_DURATION_MS       3000U
-#define SELF_TEST_BLINKS        3U
-#define SELF_TEST_HALF_MS       200U
-#define CMD_BUF_SIZE            32U
+#define CMD_BUF_SIZE            48U
 /* USER CODE END PD */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+typedef enum {
+    APP_MODE_RAINBOW_RGB = 0,
+    APP_MODE_FADE_WHITE  = 1,
+    APP_MODE_MANUAL      = 2
+} App_Mode_t;
+/* USER CODE END PTD */
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN PV */
-static Light_Stm32GpioCtx_t g_light_gpio_ctx;
-static Light_Handle_t       g_light;
-static Button_HAL_t         g_user_btn;
+static Tlc5940_Handle_t  g_tlc;
+static Button_HAL_t      g_user_btn;
+static volatile uint8_t  g_xlat_pending = 0U;
+static volatile uint32_t g_pwm_cycles   = 0U;
+
+static App_Mode_t g_mode       = APP_MODE_RAINBOW_RGB;
+static uint16_t   g_anim_phase = 0U;
+static bool       g_prev_xerr  = false;
 
 static char     g_cmd_buf[CMD_BUF_SIZE];
 static uint32_t g_cmd_len = 0U;
@@ -50,16 +69,97 @@ static uint32_t g_cmd_len = 0U;
 void SystemClock_Config(void);
 
 /* USER CODE BEGIN PFP */
+static bool SetRGB(uint16_t r, uint16_t g, uint16_t b);
+static bool SetWhite(uint16_t level);
 static void Uart_Print(const char *msg);
-static void Uart_PrintPrompt(void);
-static void Light_LogStatus(const char *reason);
-static void Light_RunStartupSelfTest(void);
-static void Uart_ExecuteLine(char *line);
-static void Uart_PollTerminal(void);
+static void Print_Status(const char *tag);
+static void Run_DemoAnimation(void);
+static void Uart_PollCommand(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/* -------------------------------------------------------------------------- */
+/* STM32 HAL Callbacks for TLC5940 Driver                                     */
+/* -------------------------------------------------------------------------- */
+
+static bool Stm32_Tlc_SpiTx(void *ctx, const uint8_t *data, size_t len)
+{
+    (void)ctx;
+
+    /* Wait until any previous latched frame is consumed by TIM3 ISR (max 5 ms) */
+    uint32_t start_ms = HAL_GetTick();
+    while (g_xlat_pending != 0U)
+    {
+        if ((HAL_GetTick() - start_ms) >= 5U)
+        {
+            break;
+        }
+    }
+
+    return (HAL_SPI_Transmit(&hspi1, (uint8_t *)data, (uint16_t)len, 50U) == HAL_OK);
+}
+
+static void Stm32_Tlc_RequestLatch(void *ctx)
+{
+    (void)ctx;
+    /* Flag TIM3 ISR to pulse XLAT cleanly while BLANK is HIGH */
+    g_xlat_pending = 1U;
+}
+
+static bool Stm32_Tlc_ReadXerrFault(void *ctx)
+{
+    (void)ctx;
+    /* XERR is open-drain active-LOW (with internal pull-up on PB2) */
+    return (HAL_GPIO_ReadPin(TLC_XERR_GPIO_Port, TLC_XERR_Pin) == GPIO_PIN_RESET);
+}
+
+/**
+ * @brief TIM3 Update ISR (every 2.05 ms -> ~488 Hz):
+ *        Resets TLC5940 12-bit PWM counter via BLANK HIGH -> LOW and latches
+ *        any pending 192-bit SPI frame safely during BLANK HIGH.
+ */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM3)
+    {
+        /* 1. Force all outputs OFF and reset internal 12-bit grayscale counter */
+        HAL_GPIO_WritePin(TLC_BLANK_GPIO_Port, TLC_BLANK_Pin, GPIO_PIN_SET);
+
+        /* 2. If new SPI frame was shifted in, pulse XLAT while BLANK is HIGH */
+        if (g_xlat_pending != 0U)
+        {
+            HAL_GPIO_WritePin(TLC_XLAT_GPIO_Port, TLC_XLAT_Pin, GPIO_PIN_SET);
+            __NOP(); __NOP(); __NOP(); __NOP();
+            __NOP(); __NOP(); __NOP(); __NOP();
+            HAL_GPIO_WritePin(TLC_XLAT_GPIO_Port, TLC_XLAT_Pin, GPIO_PIN_RESET);
+            g_xlat_pending = 0U;
+        }
+
+        /* 3. Release BLANK to begin the next 4096-step GSCLK PWM cycle */
+        HAL_GPIO_WritePin(TLC_BLANK_GPIO_Port, TLC_BLANK_Pin, GPIO_PIN_RESET);
+        g_pwm_cycles++;
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* High-level API requested by Lab 3: SetRGB() and SetWhite()                 */
+/* -------------------------------------------------------------------------- */
+
+static bool SetRGB(uint16_t r, uint16_t g, uint16_t b)
+{
+    return Tlc5940_SetRGB(&g_tlc, r, g, b);
+}
+
+static bool SetWhite(uint16_t level)
+{
+    return Tlc5940_SetWhite(&g_tlc, level);
+}
+
+/* -------------------------------------------------------------------------- */
+/* UART Telemetry & Interactive Command Parser                                */
+/* -------------------------------------------------------------------------- */
 
 static void Uart_Print(const char *msg)
 {
@@ -69,126 +169,149 @@ static void Uart_Print(const char *msg)
     }
 }
 
-static void Uart_PrintPrompt(void)
+static const char *Mode_ToString(App_Mode_t mode)
 {
-    Uart_Print("> ");
+    switch (mode)
+    {
+        case APP_MODE_RAINBOW_RGB: return "RAINBOW_RGB";
+        case APP_MODE_FADE_WHITE:  return "FADE_WHITE";
+        default:                   return "MANUAL";
+    }
 }
 
-static void Light_LogStatus(const char *reason)
+static void Print_Status(const char *tag)
 {
-    char buf[128];
+    uint16_t r = Tlc5940_GetChannel(&g_tlc, TLC5940_CH_RED);
+    uint16_t g = Tlc5940_GetChannel(&g_tlc, TLC5940_CH_GREEN);
+    uint16_t b = Tlc5940_GetChannel(&g_tlc, TLC5940_CH_BLUE);
+    uint16_t w = Tlc5940_GetChannel(&g_tlc, TLC5940_CH_WHITE);
+    bool fault = Tlc5940_HasError(&g_tlc);
+
+    char buf[192];
     (void)snprintf(buf,
                    sizeof(buf),
-                   "[LIGHT] %s -> State: %s | Mode: %s | Toggles: %lu\r\n",
-                   (reason != NULL) ? reason : "STATUS",
-                   Light_IsOn(&g_light) ? "ON" : "OFF",
-                   Light_IsAutoCycleActive(&g_light) ? "AUTO_CYCLE" : "MANUAL",
-                   (unsigned long)Light_GetToggleCount(&g_light));
+                   "\r[TLC5940] %-12s | Mode:%-11s | RGB=(%4u,%4u,%4u) | White=%4u (%4.1f mA) | XERR:%-11s",
+                   (tag != NULL) ? tag : "STAT",
+                   Mode_ToString(g_mode),
+                   (unsigned)r, (unsigned)g, (unsigned)b,
+                   (unsigned)w,
+                   (double)Tlc5940_ComputeChannelCurrentMa(w, TLC5940_IREF_KOHM_DEFAULT),
+                   fault ? "FAULT(LOW)!" : "OK");
     Uart_Print(buf);
 }
 
-static void Light_RunStartupSelfTest(void)
+static void Run_DemoAnimation(void)
 {
-    Uart_Print("[TEST] Startup self-test (3 ON/OFF cycles)...\r\n");
-
-    for (uint32_t i = 0U; i < SELF_TEST_BLINKS; i++)
+    if (g_mode == APP_MODE_FADE_WHITE)
     {
-        (void)Light_TurnOn(&g_light);
-        HAL_Delay(SELF_TEST_HALF_MS);
-        (void)Light_TurnOff(&g_light);
-        HAL_Delay(SELF_TEST_HALF_MS);
-    }
+        /* Smooth triangle wave 0 -> 4095 -> 0 on LED1 (OUT3) */
+        uint16_t step = g_anim_phase % 256U;
+        uint16_t level = (step < 128U) ? (uint16_t)(step * 32U) : (uint16_t)((255U - step) * 32U);
+        if (level > TLC5940_MAX_GS) level = TLC5940_MAX_GS;
 
-    Uart_Print("[TEST] Self-test complete. Light is OFF.\r\n");
+        (void)Tlc5940_SetChannel(&g_tlc, TLC5940_CH_RED,   0U);
+        (void)Tlc5940_SetChannel(&g_tlc, TLC5940_CH_GREEN, 0U);
+        (void)Tlc5940_SetChannel(&g_tlc, TLC5940_CH_BLUE,  0U);
+        (void)SetWhite(level);
+        g_anim_phase++;
+    }
+    else if (g_mode == APP_MODE_RAINBOW_RGB)
+    {
+        /* 3-sector RGB color wheel (R -> G -> B -> R) on D1 (OUT2/OUT1/OUT0) */
+        uint16_t pos = g_anim_phase % 384U;
+        uint16_t r = 0U, g = 0U, b = 0U;
+
+        if (pos < 128U)
+        {
+            r = (uint16_t)((127U - pos) * 32U);
+            g = (uint16_t)(pos * 32U);
+        }
+        else if (pos < 256U)
+        {
+            uint16_t p = (uint16_t)(pos - 128U);
+            g = (uint16_t)((127U - p) * 32U);
+            b = (uint16_t)(p * 32U);
+        }
+        else
+        {
+            uint16_t p = (uint16_t)(pos - 256U);
+            b = (uint16_t)((127U - p) * 32U);
+            r = (uint16_t)(p * 32U);
+        }
+
+        (void)Tlc5940_SetChannel(&g_tlc, TLC5940_CH_WHITE, 0U);
+        (void)SetRGB(r, g, b);
+        g_anim_phase++;
+    }
 }
 
 static void Uart_ExecuteLine(char *line)
 {
-    /* Trim leading whitespace */
     char *cmd = line;
-    while ((*cmd == ' ') || (*cmd == '\t'))
-    {
-        cmd++;
-    }
-
-    /* Trim trailing whitespace and normalize to lowercase */
+    while ((*cmd == ' ') || (*cmd == '\t')) cmd++;
     size_t len = strlen(cmd);
-    while ((len > 0U) && ((cmd[len - 1U] == ' ') || (cmd[len - 1U] == '\t')))
-    {
-        cmd[--len] = '\0';
-    }
-    for (size_t i = 0U; i < len; i++)
-    {
-        cmd[i] = (char)tolower((unsigned char)cmd[i]);
-    }
+    while ((len > 0U) && ((cmd[len - 1U] == ' ') || (cmd[len - 1U] == '\t'))) cmd[--len] = '\0';
+    for (size_t i = 0U; i < len; i++) cmd[i] = (char)tolower((unsigned char)cmd[i]);
+    if (len == 0U) return;
 
-    if (len == 0U)
-    {
-        return;
-    }
+    unsigned int v1 = 0U, v2 = 0U, v3 = 0U;
 
-    if ((strcmp(cmd, "on") == 0) || (strcmp(cmd, "1") == 0))
+    if (sscanf(cmd, "rgb %u %u %u", &v1, &v2, &v3) == 3)
     {
-        (void)Light_TurnOn(&g_light);
-        Light_LogStatus("CMD 'on'");
+        g_mode = APP_MODE_MANUAL;
+        (void)SetRGB((uint16_t)v1, (uint16_t)v2, (uint16_t)v3);
+        Print_Status("CMD rgb");
     }
-    else if ((strcmp(cmd, "off") == 0) || (strcmp(cmd, "0") == 0))
+    else if (sscanf(cmd, "white %u", &v1) == 1)
     {
-        (void)Light_TurnOff(&g_light);
-        Light_LogStatus("CMD 'off'");
+        g_mode = APP_MODE_MANUAL;
+        (void)SetWhite((uint16_t)v1);
+        Print_Status("CMD white");
     }
-    else if ((strcmp(cmd, "toggle") == 0) || (strcmp(cmd, "t") == 0))
+    else if (strcmp(cmd, "fade") == 0)
     {
-        (void)Light_Toggle(&g_light);
-        Light_LogStatus("CMD 'toggle'");
+        g_mode = APP_MODE_FADE_WHITE;
+        g_anim_phase = 0U;
+        Print_Status("MODE fade");
     }
-    else if ((strcmp(cmd, "pulse") == 0) || (strcmp(cmd, "p") == 0))
+    else if (strcmp(cmd, "rainbow") == 0)
     {
-        (void)Light_PulseOn(&g_light, PULSE_DURATION_MS);
-        Light_LogStatus("CMD 'pulse' (3s ON)");
+        g_mode = APP_MODE_RAINBOW_RGB;
+        g_anim_phase = 0U;
+        Print_Status("MODE rainbow");
     }
-    else if ((strcmp(cmd, "auto") == 0) || (strcmp(cmd, "a") == 0))
+    else if (strcmp(cmd, "off") == 0)
     {
-        if (Light_IsAutoCycleActive(&g_light))
-        {
-            (void)Light_StopAutoCycle(&g_light);
-            Light_LogStatus("CMD 'auto' (STOP)");
-        }
-        else
-        {
-            (void)Light_StartAutoCycle(&g_light, AUTO_CYCLE_ON_MS, AUTO_CYCLE_OFF_MS);
-            Light_LogStatus("CMD 'auto' (START 1s/1s)");
-        }
+        g_mode = APP_MODE_MANUAL;
+        (void)Tlc5940_SetAllOff(&g_tlc);
+        Print_Status("CMD off");
     }
-    else if ((strcmp(cmd, "status") == 0) || (strcmp(cmd, "s") == 0))
+    else if (strcmp(cmd, "status") == 0)
     {
-        Light_LogStatus("STATUS");
+        Print_Status("STATUS");
     }
-    else if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "h") == 0) || (strcmp(cmd, "?") == 0))
+    else if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
     {
-        Uart_Print("Commands: on | off | toggle | pulse | auto | status | help\r\n");
+        Uart_Print("Comenzi (0..4095): rgb <r> <g> <b> | white <val> | fade | rainbow | off | status\r\n");
     }
     else
     {
-        Uart_Print("[ERR] Unknown command. Type: on | off | toggle | pulse | auto | status\r\n");
+        Uart_Print("[ERR] Comanda necunoscuta. Scrie 'help' pentru lista de comenzi.\r\n");
     }
 }
 
-static void Uart_PollTerminal(void)
+static void Uart_PollCommand(void)
 {
     uint8_t ch = 0U;
 
-    /* Clear overrun error flag if terminal bursts characters */
     if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_ORE) != RESET)
     {
         __HAL_UART_CLEAR_OREFLAG(&huart2);
     }
-
     if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_RXNE) == RESET)
     {
         return;
     }
-
     if (HAL_UART_Receive(&huart2, &ch, 1U, 10U) != HAL_OK)
     {
         return;
@@ -202,22 +325,15 @@ static void Uart_PollTerminal(void)
             Uart_Print("\r\n");
             Uart_ExecuteLine(g_cmd_buf);
             g_cmd_len = 0U;
-            Uart_PrintPrompt();
         }
     }
     else if ((ch == '\b') || (ch == 0x7FU))
     {
-        if (g_cmd_len > 0U)
-        {
-            g_cmd_len--;
-        }
+        if (g_cmd_len > 0U) g_cmd_len--;
     }
     else if ((ch >= 0x20U) && (ch <= 0x7EU))
     {
-        if (g_cmd_len < (CMD_BUF_SIZE - 1U))
-        {
-            g_cmd_buf[g_cmd_len++] = (char)ch;
-        }
+        if (g_cmd_len < (CMD_BUF_SIZE - 1U)) g_cmd_buf[g_cmd_len++] = (char)ch;
     }
 }
 
@@ -229,30 +345,41 @@ static void Uart_PollTerminal(void)
   */
 int main(void)
 {
-    /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
     HAL_Init();
-
-    /* Configure the system clock (64 MHz via HSI16 + PLL) */
     SystemClock_Config();
 
-    /* Initialize all configured peripherals */
+    /* 1. Initialize all configured peripherals */
     MX_GPIO_Init();
+    MX_SPI1_Init();
+    MX_TIM1_Init();
+    MX_TIM3_Init();
     MX_USART2_UART_Init();
 
     /* USER CODE BEGIN 2 */
-    Uart_Print("\r\n====================================================\r\n");
-    Uart_Print(" Lab 1: Open-Loop ON/OFF Control - Light Actuator\r\n");
-    Uart_Print(" Board: NUCLEO-G071RB | LED Pin: PA5 (D13 / LD4)\r\n");
-    Uart_Print(" Terminal (115200): type 'on' or 'off' + Enter\r\n");
-    Uart_Print(" Extra: toggle | pulse | auto | status | help\r\n");
-    Uart_Print("====================================================\r\n");
+    /* Keep DCPRG fixed LOW (default maximum EEPROM dot-correction) */
+    HAL_GPIO_WritePin(TLC_DCPRG_GPIO_Port, TLC_DCPRG_Pin, GPIO_PIN_RESET);
 
-    if (Light_HAL_Init(&g_light,
-                       &g_light_gpio_ctx,
-                       LIGHT_ACTUATOR_GPIO_Port,
-                       LIGHT_ACTUATOR_Pin,
-                       LIGHT_POLARITY_ACTIVE_HIGH,
-                       LIGHT_STATE_OFF) != LIGHT_OK)
+    /* 2. Start continuous 2 MHz GSCLK PWM on TIM1_CH1 (PA8) immediately */
+    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    /* 3. Start TIM3 periodic BLANK/XLAT refresh timer (2.05 ms -> ~488 Hz) */
+    if (HAL_TIM_Base_Start_IT(&htim3) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    /* 4. Initialize TLC5940 driver library with STM32 HAL callbacks */
+    Tlc5940_Hw_t tlc_hw = {
+        .spi_transmit    = Stm32_Tlc_SpiTx,
+        .request_latch   = Stm32_Tlc_RequestLatch,
+        .read_xerr_fault = Stm32_Tlc_ReadXerrFault,
+        .ctx             = NULL
+    };
+
+    if (!Tlc5940_Init(&g_tlc, &tlc_hw))
     {
         Error_Handler();
     }
@@ -260,63 +387,76 @@ int main(void)
     Button_HAL_Init(&g_user_btn,
                     USER_BTN_GPIO_Port,
                     USER_BTN_Pin,
-                    true, /* B1 on NUCLEO-G071RB is active-low */
+                    true,
                     BTN_DEBOUNCE_MS,
                     BTN_LONG_PRESS_MS);
 
-    Light_RunStartupSelfTest();
-    Light_LogStatus("INIT");
-    Uart_PrintPrompt();
+    Uart_Print("\r\n================================================================\r\n");
+    Uart_Print(" Lab 3: Control LED Alb (LED1) & RGB (D1) cu driver TLC5940\r\n");
+    Uart_Print(" SPI1: PA5(SCK)/PA7(MOSI) | GSCLK: PA8(2MHz) | BLANK: PB1\r\n");
+    Uart_Print(" XLAT: PB0 | DCPRG: PB10(LOW) | XERR: PB2(PU) | Imax=19.55 mA\r\n");
+    Uart_Print(" UART (115200): rgb <r> <g> <b> | white <v> | fade | rainbow | off\r\n");
+    Uart_Print(" Buton B1: apasare scurta schimba modul (RAINBOW / FADE / OFF)\r\n");
+    Uart_Print("================================================================\r\n");
 
-    Light_State_t prev_state = Light_GetState(&g_light);
+    Print_Status("INIT");
+
+    uint32_t last_anim_ms = HAL_GetTick();
+    uint32_t last_tel_ms  = HAL_GetTick();
     /* USER CODE END 2 */
 
     /* Infinite loop */
     /* USER CODE BEGIN WHILE */
     while (1)
     {
-        /* 1. Update non-blocking open-loop timed operations (pulse / auto-cycle) */
-        (void)Light_Update(&g_light);
+        uint32_t now_ms = HAL_GetTick();
 
-        Light_State_t curr_state = Light_GetState(&g_light);
-        if (curr_state != prev_state)
+        /* Update fade / rainbow animations every 20 ms */
+        if ((now_ms - last_anim_ms) >= ANIM_STEP_MS)
         {
-            prev_state = curr_state;
-            Uart_Print("\r\n");
-            Light_LogStatus("TIMED_UPDATE");
-            Uart_PrintPrompt();
+            last_anim_ms = now_ms;
+            Run_DemoAnimation();
         }
 
-        /* 2. Poll debounced USER button (PC13) */
+        /* Monitor XERR fault pin (PB2, active-LOW) */
+        bool curr_xerr = Tlc5940_HasError(&g_tlc);
+        if (curr_xerr && !g_prev_xerr)
+        {
+            Uart_Print("\r\n[WARN] XERR activ (LOW): posibil LED defect (open/short) sau supraincalzire!\r\n");
+        }
+        g_prev_xerr = curr_xerr;
+
+        /* Periodic single-line in-place UART telemetry (paused while user is typing) */
+        if ((g_cmd_len == 0U) && ((now_ms - last_tel_ms) >= TELEMETRY_PERIOD_MS))
+        {
+            last_tel_ms = now_ms;
+            Print_Status("LIVE");
+        }
+
+        /* USER button B1 cycles modes: RAINBOW_RGB -> FADE_WHITE -> MANUAL(OFF) */
         Button_Event_t btn_evt = Button_HAL_Update(&g_user_btn);
         if (btn_evt == BTN_EVENT_SHORT_PRESS)
         {
-            (void)Light_Toggle(&g_light);
-            prev_state = Light_GetState(&g_light);
-            Uart_Print("\r\n");
-            Light_LogStatus("BTN_SHORT (TOGGLE)");
-            Uart_PrintPrompt();
-        }
-        else if (btn_evt == BTN_EVENT_LONG_PRESS)
-        {
-            Uart_Print("\r\n");
-            if (Light_IsAutoCycleActive(&g_light))
+            if (g_mode == APP_MODE_RAINBOW_RGB)
             {
-                (void)Light_StopAutoCycle(&g_light);
-                Light_LogStatus("BTN_LONG (AUTO STOP)");
+                g_mode = APP_MODE_FADE_WHITE;
+                g_anim_phase = 0U;
+            }
+            else if (g_mode == APP_MODE_FADE_WHITE)
+            {
+                g_mode = APP_MODE_MANUAL;
+                (void)Tlc5940_SetAllOff(&g_tlc);
             }
             else
             {
-                (void)Light_StartAutoCycle(&g_light, AUTO_CYCLE_ON_MS, AUTO_CYCLE_OFF_MS);
-                Light_LogStatus("BTN_LONG (AUTO START 1s/1s)");
+                g_mode = APP_MODE_RAINBOW_RGB;
+                g_anim_phase = 0U;
             }
-            prev_state = Light_GetState(&g_light);
-            Uart_PrintPrompt();
+            Print_Status("BTN");
         }
 
-        /* 3. Process UART terminal line commands ("on", "off", etc.) */
-        Uart_PollTerminal();
-        prev_state = Light_GetState(&g_light);
+        /* Process UART terminal commands */
+        Uart_PollCommand();
     }
     /* USER CODE END WHILE */
 }
@@ -330,10 +470,8 @@ void SystemClock_Config(void)
     RCC_OscInitTypeDef RCC_OscInitStruct = {0};
     RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
-    /** Configure the main internal regulator output voltage */
     HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1);
 
-    /** Initializes the RCC Oscillators according to the specified parameters */
     RCC_OscInitStruct.OscillatorType      = RCC_OSCILLATORTYPE_HSI;
     RCC_OscInitStruct.HSIState            = RCC_HSI_ON;
     RCC_OscInitStruct.HSIDiv              = RCC_HSI_DIV1;
@@ -350,7 +488,6 @@ void SystemClock_Config(void)
         Error_Handler();
     }
 
-    /** Initializes the CPU, AHB and APB buses clocks */
     RCC_ClkInitStruct.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK
                                      | RCC_CLOCKTYPE_PCLK1;
     RCC_ClkInitStruct.SYSCLKSource   = RCC_SYSCLKSOURCE_PLLCLK;
@@ -363,10 +500,6 @@ void SystemClock_Config(void)
     }
 }
 
-/**
-  * @brief  This function is executed in case of error occurrence.
-  * @retval None
-  */
 void Error_Handler(void)
 {
     __disable_irq();

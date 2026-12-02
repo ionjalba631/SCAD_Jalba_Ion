@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file    stm32g0xx_hal_conf.h
-  * @brief   HAL configuration file for NUCLEO-G071RB (STM32G071RBT6).
+  * @brief   HAL configuration file for Lab 3 (NUCLEO-G071RB + TLC5940).
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -23,6 +23,8 @@ extern "C" {
 #define HAL_GPIO_MODULE_ENABLED
 #define HAL_PWR_MODULE_ENABLED
 #define HAL_RCC_MODULE_ENABLED
+#define HAL_SPI_MODULE_ENABLED
+#define HAL_TIM_MODULE_ENABLED
 #define HAL_UART_MODULE_ENABLED
 
 /* ########################## Register Callbacks selection ################## */
@@ -51,31 +53,24 @@ extern "C" {
 #if !defined (HSE_VALUE)
   #define HSE_VALUE    (8000000UL)
 #endif
-
 #if !defined (HSE_STARTUP_TIMEOUT)
   #define HSE_STARTUP_TIMEOUT    (100UL)
 #endif
-
 #if !defined (HSI_VALUE)
   #define HSI_VALUE    (16000000UL)
 #endif
-
 #if !defined (HSI48_VALUE)
   #define HSI48_VALUE   (48000000UL)
 #endif
-
 #if !defined (LSI_VALUE)
   #define LSI_VALUE  (32000UL)
 #endif
-
 #if !defined (LSE_VALUE)
   #define LSE_VALUE  (32768UL)
 #endif
-
 #if !defined (LSE_STARTUP_TIMEOUT)
   #define LSE_STARTUP_TIMEOUT    (5000UL)
 #endif
-
 #if !defined (EXTERNAL_I2S1_CLOCK_VALUE)
   #define EXTERNAL_I2S1_CLOCK_VALUE    (48000UL)
 #endif
@@ -86,9 +81,6 @@ extern "C" {
 #define USE_RTOS                     0U
 #define PREFETCH_ENABLE              1U
 #define INSTRUCTION_CACHE_ENABLE     1U
-
-/* ################## Assert Selection ############################## */
-/* #define USE_FULL_ASSERT    1U */
 
 /* Includes ------------------------------------------------------------------*/
 #ifdef HAL_RCC_MODULE_ENABLED
@@ -111,6 +103,12 @@ extern "C" {
 #endif
 #ifdef HAL_PWR_MODULE_ENABLED
   #include "stm32g0xx_hal_pwr.h"
+#endif
+#ifdef HAL_SPI_MODULE_ENABLED
+  #include "stm32g0xx_hal_spi.h"
+#endif
+#ifdef HAL_TIM_MODULE_ENABLED
+  #include "stm32g0xx_hal_tim.h"
 #endif
 #ifdef HAL_UART_MODULE_ENABLED
   #include "stm32g0xx_hal_uart.h"

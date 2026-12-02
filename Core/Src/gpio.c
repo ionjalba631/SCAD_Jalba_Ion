@@ -2,14 +2,16 @@
 /**
   ******************************************************************************
   * @file    gpio.c
-  * @brief   GPIO initialization for NUCLEO-G071RB:
-  *          - PA5 (LIGHT_ACTUATOR / D13 / LD4): Push-Pull Output, initial RESET (OFF)
-  *          - PC13 (USER_BTN / B1): Input, No Pull (active-low on Nucleo board)
+  * @brief   GPIO initialization for Lab 3 (TLC5940 control + USER button):
+  *          - PB0  (XLAT):  Output PP, initial RESET (LOW)
+  *          - PB1  (BLANK): Output PP, initial SET   (HIGH -> LEDs OFF at boot)
+  *          - PB10 (DCPRG): Output PP, fixed RESET   (LOW -> max EEPROM DC)
+  *          - PB2  (XERR):  Input, Pull-Up (open-drain active-LOW fault flag)
+  *          - PC13 (B1):    Input, No Pull (active-LOW USER button)
   ******************************************************************************
   */
 /* USER CODE END Header */
 
-/* Includes ------------------------------------------------------------------*/
 #include "gpio.h"
 
 void MX_GPIO_Init(void)
@@ -19,20 +21,29 @@ void MX_GPIO_Init(void)
     /* GPIO Ports Clock Enable */
     __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
 
-    /* Configure initial GPIO pin Output Level: LIGHT_ACTUATOR = OFF (RESET) */
-    HAL_GPIO_WritePin(LIGHT_ACTUATOR_GPIO_Port, LIGHT_ACTUATOR_Pin, GPIO_PIN_RESET);
+    /* Safe initial output levels: BLANK = HIGH (outputs OFF), XLAT = LOW, DCPRG = LOW */
+    HAL_GPIO_WritePin(TLC_BLANK_GPIO_Port, TLC_BLANK_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(TLC_XLAT_GPIO_Port,  TLC_XLAT_Pin,  GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(TLC_DCPRG_GPIO_Port, TLC_DCPRG_Pin, GPIO_PIN_RESET);
 
-    /* Configure GPIO pin : USER_BTN_Pin (PC13) */
+    /* Configure PC13 (USER_BTN) */
     GPIO_InitStruct.Pin  = USER_BTN_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(USER_BTN_GPIO_Port, &GPIO_InitStruct);
 
-    /* Configure GPIO pin : LIGHT_ACTUATOR_Pin (PA5 / D13 / LD4) */
-    GPIO_InitStruct.Pin   = LIGHT_ACTUATOR_Pin;
+    /* Configure PB0 (XLAT), PB1 (BLANK), PB10 (DCPRG) as fast Push-Pull Outputs */
+    GPIO_InitStruct.Pin   = TLC_XLAT_Pin | TLC_BLANK_Pin | TLC_DCPRG_Pin;
     GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
     GPIO_InitStruct.Pull  = GPIO_NOPULL;
-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(LIGHT_ACTUATOR_GPIO_Port, &GPIO_InitStruct);
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    /* Configure PB2 (XERR) as Input with internal Pull-Up (open-drain active-LOW) */
+    GPIO_InitStruct.Pin  = TLC_XERR_Pin;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(TLC_XERR_GPIO_Port, &GPIO_InitStruct);
 }
