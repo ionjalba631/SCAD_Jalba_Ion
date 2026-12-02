@@ -8,7 +8,7 @@
 /* USER CODE END Header */
 
 /* Includes ------------------------------------------------------------------*/
-#include "main.h"
+#include "stm32g0xx_hal.h"
 #include "stm32g0xx_it.h"
 
 void NMI_Handler(void)
