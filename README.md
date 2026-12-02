@@ -6,9 +6,9 @@ Proiect realizat pentru placa **STM32 NUCLEO-G071RB** (`STM32G071RBT6`), integra
 
 1. **Configurare hardware și GPIO compatibilă STM32CubeMX** ([Lab_1.ioc](Lab_1.ioc), `Core/Inc`, `Core/Src`):
    - Ceas sistem: `64 MHz` (HSI `16 MHz` + PLL).
-   - `PA5` (`LIGHT_ACTUATOR` / `LD4` LED integrat): ieșire digitală Push-Pull, stare inițială `LOW` (`OFF`).
+   - `PA5` (`LIGHT_ACTUATOR` / pinul `D13` pe `CN5` și LED-ul integrat `LD4`): ieșire digitală Push-Pull, stare inițială `LOW` (`OFF`).
    - `PC13` (`USER_BTN` / buton `B1`): intrare digitală (activ pe `LOW` pe placa NUCLEO-G071RB).
-   - `PA2` / `PA3` (`USART2` ST-LINK VCP): `115200 8N1` pentru diagnosticare și comandă din Serial Monitor.
+   - `PA2` / `PA3` (`USART2` ST-LINK VCP): `115200 8N1` pentru comenzi din terminal (`on` / `off`) și diagnosticare.
 2. **Bibliotecă proprie independentă de STM32** (`lib/LightActuator/`):
    - Zero dependențe de STM32 sau HAL (doar C standard: `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`).
    - Folosește inversarea dependențelor (interfața de callback-uri `Light_HwInterface_t`: `write_pin`, `read_pin`, `get_tick_ms`, `ctx`).
@@ -20,7 +20,7 @@ Proiect realizat pentru placa **STM32 NUCLEO-G071RB** (`STM32G071RBT6`), integra
    - **Auto-test la pornire**: 3 cicluri ON/OFF (`200 ms` ON / `200 ms` OFF), urmate de starea `OFF`.
    - **Apăsare scurtă `USER_BTN` (`PC13`)**: comută starea actuatorului Lumină (`ON` ↔ `OFF`).
    - **Apăsare lungă `USER_BTN` (`>= 1 s`)**: pornește / oprește ciclul automat ON/OFF în buclă deschisă (`1000 ms` ON / `1000 ms` OFF).
-   - **Comenzi opționale UART (`115200` baud)**: `1` (ON), `0` (OFF), `t` (Toggle), `p` (impuls 3s), `a` (Auto Cycle), `s` (Status), `h` (Help).
+   - **Comenzi din terminal / Serial Monitor (`115200` baud):** tastează **`on`** + Enter (aprinde LED-ul), **`off`** + Enter (stinge LED-ul), **`toggle`**, **`pulse`** (impuls ON 3 s), **`auto`** (ciclu automat 1 s / 1 s), **`status`**, **`help`**.
 
 ## Structura proiectului
 

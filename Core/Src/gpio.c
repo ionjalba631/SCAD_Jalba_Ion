@@ -3,7 +3,7 @@
   ******************************************************************************
   * @file    gpio.c
   * @brief   GPIO initialization for NUCLEO-G071RB:
-  *          - PA5 (LIGHT_ACTUATOR / LD4): Push-Pull Output, initial RESET (OFF)
+  *          - PA5 (LIGHT_ACTUATOR / D13 / LD4): Push-Pull Output, initial RESET (OFF)
   *          - PC13 (USER_BTN / B1): Input, No Pull (active-low on Nucleo board)
   ******************************************************************************
   */
@@ -12,13 +12,6 @@
 /* Includes ------------------------------------------------------------------*/
 #include "gpio.h"
 
-/** Configure pins as
-        * Analog
-        * Input
-        * Output
-        * EVENT_OUT
-        * EXTI
-*/
 void MX_GPIO_Init(void)
 {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
@@ -36,7 +29,7 @@ void MX_GPIO_Init(void)
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(USER_BTN_GPIO_Port, &GPIO_InitStruct);
 
-    /* Configure GPIO pin : LIGHT_ACTUATOR_Pin (PA5) */
+    /* Configure GPIO pin : LIGHT_ACTUATOR_Pin (PA5 / D13 / LD4) */
     GPIO_InitStruct.Pin   = LIGHT_ACTUATOR_Pin;
     GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
     GPIO_InitStruct.Pull  = GPIO_NOPULL;

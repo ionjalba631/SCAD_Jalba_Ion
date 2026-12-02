@@ -53,14 +53,6 @@ typedef struct {
 
 /**
  * @brief Initialize a Light_Handle_t bound to an STM32 GPIO pin via STM32 HAL.
- *
- * @param handle        Pointer to LightActuator instance handle.
- * @param gpio_ctx      Pointer to persistent STM32 GPIO context struct (must outlive handle).
- * @param port          STM32 GPIO port (e.g. LIGHT_ACTUATOR_GPIO_Port / GPIOA).
- * @param pin           STM32 GPIO pin mask (e.g. LIGHT_ACTUATOR_Pin / GPIO_PIN_5).
- * @param polarity      LIGHT_POLARITY_ACTIVE_HIGH or LIGHT_POLARITY_ACTIVE_LOW.
- * @param initial_state Initial logical state (LIGHT_STATE_OFF or LIGHT_STATE_ON).
- * @return Light_Status_t
  */
 Light_Status_t Light_HAL_Init(Light_Handle_t *handle,
                               Light_Stm32GpioCtx_t *gpio_ctx,

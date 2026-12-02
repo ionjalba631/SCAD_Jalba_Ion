@@ -108,7 +108,7 @@ Button_Event_t Button_HAL_Update(Button_HAL_t *btn)
         return BTN_EVENT_NONE;
     }
 
-    uint32_t now_ms     = HAL_GetTick();
+    uint32_t now_ms      = HAL_GetTick();
     bool     raw_pressed = Button_ReadRawPressed(btn);
 
     if (raw_pressed != btn->last_raw_pressed)
@@ -125,13 +125,11 @@ Button_Event_t Button_HAL_Update(Button_HAL_t *btn)
 
             if (btn->stable_pressed)
             {
-                /* Button just became stably pressed */
                 btn->press_start_ms      = now_ms;
                 btn->long_press_reported = false;
             }
             else
             {
-                /* Button released: report short press if long press was not triggered */
                 if (!btn->long_press_reported)
                 {
                     return BTN_EVENT_SHORT_PRESS;
