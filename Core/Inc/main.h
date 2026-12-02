@@ -22,6 +22,9 @@ extern "C" {
 void Error_Handler(void);
 
 /* Private defines -----------------------------------------------------------*/
+#define LDR_ADC_Pin              GPIO_PIN_0  /* A0 (Arduino CN8) -> ADC1_IN0 */
+#define LDR_ADC_GPIO_Port        GPIOA
+
 #define USER_BTN_Pin             GPIO_PIN_13
 #define USER_BTN_GPIO_Port       GPIOC
 

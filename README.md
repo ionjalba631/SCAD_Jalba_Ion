@@ -1,67 +1,49 @@
-# Lucrarea de laborator nr. 1 — Control ON/OFF în buclă deschisă (Actuator: Lumină)
+# Lucrarea de laborator nr. 2 — Achiziția nivelului de luminozitate cu fotorezistor LDR (ADC1 + DMA Circular)
 
-Proiect realizat pentru placa **STM32 NUCLEO-G071RB** (`STM32G071RBT6`), integrat cu **STM32CubeMX** și **VS Code + PlatformIO** (`framework = stm32cube`).
+Proiect realizat pe placa **STM32 NUCLEO-G071RB** (`STM32G071RBT6`), configurat compatibil **STM32CubeMX** ([Lab_2.ioc](Lab_2.ioc)) și integrat în **VS Code + PlatformIO** (`framework = stm32cube`).
 
-## Obiective îndeplinite
+## Configurare hardware
 
-1. **Configurare hardware și GPIO compatibilă STM32CubeMX** ([Lab_1.ioc](Lab_1.ioc), `Core/Inc`, `Core/Src`):
-   - Ceas sistem: `64 MHz` (HSI `16 MHz` + PLL).
-   - `PA5` (`LIGHT_ACTUATOR` / pinul `D13` pe `CN5` și LED-ul integrat `LD4`): ieșire digitală Push-Pull, stare inițială `LOW` (`OFF`).
-   - `PC13` (`USER_BTN` / buton `B1`): intrare digitală (activ pe `LOW` pe placa NUCLEO-G071RB).
-   - `PA2` / `PA3` (`USART2` ST-LINK VCP): `115200 8N1` pentru comenzi din terminal (`on` / `off`) și diagnosticare.
-2. **Bibliotecă proprie independentă de STM32** (`lib/LightActuator/`):
-   - Zero dependențe de STM32 sau HAL (doar C standard: `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`).
-   - Folosește inversarea dependențelor (interfața de callback-uri `Light_HwInterface_t`: `write_pin`, `read_pin`, `get_tick_ms`, `ctx`).
-   - Suportă polaritate `ACTIVE_HIGH` / `ACTIVE_LOW`, control ON/OFF/Toggle, contorizare tranziții, impuls temporizat în buclă deschisă (`Light_PulseOn`) și ciclu automat periodic ON/OFF (`Light_StartAutoCycle`).
-3. **Wrapper STM32 HAL** (`Core/Inc/light_hal_wrapper.h`, `Core/Src/light_hal_wrapper.c`):
-   - Conectează biblioteca `LightActuator` la `HAL_GPIO_WritePin`, `HAL_GPIO_ReadPin` și `HAL_GetTick`.
-   - Include un wrapper software cu debounce pentru butonul `USER_BTN` (`PC13`), cu detecție pentru apăsare scurtă (`50 ms` debounce) și apăsare lungă (`>= 1000 ms`).
-4. **Control ON/OFF în buclă deschisă** (`Core/Src/main.c`):
-   - **Auto-test la pornire**: 3 cicluri ON/OFF (`200 ms` ON / `200 ms` OFF), urmate de starea `OFF`.
-   - **Apăsare scurtă `USER_BTN` (`PC13`)**: comută starea actuatorului Lumină (`ON` ↔ `OFF`).
-   - **Apăsare lungă `USER_BTN` (`>= 1 s`)**: pornește / oprește ciclul automat ON/OFF în buclă deschisă (`1000 ms` ON / `1000 ms` OFF).
-   - **Comenzi din terminal / Serial Monitor (`115200` baud):** tastează **`on`** + Enter (aprinde LED-ul), **`off`** + Enter (stinge LED-ul), **`toggle`**, **`pulse`** (impuls ON 3 s), **`auto`** (ciclu automat 1 s / 1 s), **`status`**, **`help`**.
-
-## Structura proiectului
+Divizor rezistiv cu $R_5 = 1\,\text{k}\Omega$ și fotorezistor LDR:
 
 ```text
-Lab_1/
-├── Lab_1.ioc                                 # Configurație STM32CubeMX (NUCLEO-G071RB)
-├── platformio.ini                            # Configurație PlatformIO (include_dir=Core/Inc, src_dir=Core/Src)
-├── Core/
-│   ├── Inc/
-│   │   ├── main.h                            # Definiții pini (PA5, PC13, PA2/PA3)
-│   │   ├── gpio.h / usart.h                  # Prototipuri inițializare periferice CubeMX
-│   │   ├── stm32g0xx_hal_conf.h              # Configurație module STM32G0 HAL
-│   │   ├── stm32g0xx_it.h                    # Prototipuri rutine de întrerupere
-│   │   └── light_hal_wrapper.h               # Wrapper STM32 HAL pentru LightActuator + buton
-│   └── Src/
-│       ├── main.c                            # Aplicația principală de control ON/OFF
-│       ├── gpio.c / usart.c                  # Inițializare GPIO și USART2 (stil CubeMX)
-│       ├── stm32g0xx_hal_msp.c               # Inițializare MSP
-│       ├── stm32g0xx_it.c                    # SysTick_Handler -> HAL_IncTick()
-│       └── light_hal_wrapper.c               # Implementare wrapper STM32 HAL
-├── lib/
-│   └── LightActuator/                        # Bibliotecă C independentă de platformă
-│       ├── library.json
-│       ├── include/light_actuator.h
-│       └── src/light_actuator.c
-└── test/
-    └── test_light_actuator/
-        └── test_light_actuator.c             # Teste unitare cu mock GPIO & tick
+3.3V (3V3 pe CN6) ───[ R5 = 1 kΩ ]───┬─── PA0 (A0 pe CN8, ADC1_IN0)
+                                     │
+                                 [ R_LDR ]
+                                     │
+                                    GND
 ```
 
-## Compilare, încărcare și testare
+**Conectare rapidă la Standul 4 (`J4`, doar 3 fire jumper):**
+- **`3V3`** (NUCLEO `CN6`) → **`3.3`** (Stand 4 `J4`)
+- **`GND`** (NUCLEO `CN6`) → **`GND`** (Stand 4 `J4`)
+- **`A0`** (`PA0`, NUCLEO `CN8`) → **`LDR`** (Stand 4 `J4`)
+
+*(Alternativ, pe breadboard cu un LDR extern + rezistor de `1 kΩ` legat exact ca în schema de mai sus).*
+
+## Periferice configurate (STM32CubeMX)
+
+- **Ceas sistem:** `64 MHz` (HSI `16 MHz` + PLL).
+- **`ADC1` (`PA0` / `ADC_CHANNEL_0`):** rezoluție `12-bit` (`0..4095`), ceas sincron `PCLK/4` (`16 MHz`), `ContinuousConvMode = ENABLE`, `DMAContinuousRequests = ENABLE`, timp de eșantionare `160.5` cicluri, autocalibrare la pornire (`HAL_ADCEx_Calibration_Start`).
+- **`DMA1_Channel1` (`DMA_REQUEST_ADC1`):** `Peripheral → Memory`, mod **`DMA_CIRCULAR`**, aliniere `HalfWord` (`uint16_t`), buffer de $N = 64$ eșantioane, întrerupere `DMA1_Channel1_IRQn`.
+- **`USART2` (`PA2`/`PA3`, ST-LINK VCP):** `115200 8N1` pentru transmiterea rezultatelor la fiecare `500 ms`.
+
+## Formule implementate (`lib/LdrSensor/`)
+
+1. **Media valorilor ADC (filtrare buffer DMA, $N = 64$):**
+   $$ADC_{\text{mediu}} = \frac{1}{N} \sum_{i=1}^{N} ADC_i$$
+2. **Conversia ADC în tensiune:**
+   $$V_{LDR} = \frac{ADC_{\text{mediu}}}{4095} \times 3.3\,\text{V}$$
+3. **Calcularea rezistenței LDR ($R_5 = 1\,\text{k}\Omega$):**
+   $$R_{LDR} = R_5 \times \frac{V_{LDR}}{3.3 - V_{LDR}}$$
+4. **Nivelul relativ de luminozitate (%):**
+   $$\text{Luminozitate (\%)} = \left(1 - \frac{ADC_{\text{mediu}}}{ADC_{\text{ref}}}\right) \times 100\%$$
+   *(implicit $ADC_{\text{ref}} = 4095$; se poate calibra la referința curentă de întuneric prin apăsare scurtă pe `B1` sau comanda `cal` în terminal, și reseta prin apăsare lungă pe `B1` sau comanda `reset`).*
+
+## Compilare, încărcare și monitorizare
 
 ```powershell
-# Compilare firmware pentru NUCLEO-G071RB
-pio run
-
-# Încărcare pe placa NUCLEO-G071RB (conectată prin ST-LINK)
-pio run --target upload
-
-# Monitorizare serială (115200 baud)
-pio device monitor
+pio run                  # compilare firmware
+pio run --target upload  # încărcare pe NUCLEO-G071RB (E:\)
+pio device monitor       # monitor serial (COM5, 115200 bps)
 ```
-
-> **Notă integrare STM32CubeMX + PlatformIO:** PlatformIO include automat `startup_stm32g071xx.S` și `system_stm32g0xx.c` din pachetul `framework-stm32cubeg0`, astfel că nu este necesară duplicarea acestora în `Core/Src`.
