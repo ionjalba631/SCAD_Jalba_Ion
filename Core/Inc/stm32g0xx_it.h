@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file    stm32g0xx_it.h
-  * @brief   This file contains the headers of the interrupt handlers.
+  * @brief   Interrupt handlers prototypes.
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -19,6 +19,7 @@ void HardFault_Handler(void);
 void SVC_Handler(void);
 void PendSV_Handler(void);
 void SysTick_Handler(void);
+void DMA1_Channel1_IRQHandler(void);
 
 #ifdef __cplusplus
 }

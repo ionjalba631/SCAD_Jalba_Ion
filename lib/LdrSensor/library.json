@@ -1,0 +1,10 @@
+{
+  "name": "LdrSensor",
+  "version": "1.0.0",
+  "description": "Platform-independent LDR light sensor DMA buffer averaging, voltage, resistance, and relative brightness calculation library.",
+  "keywords": ["ldr", "adc", "dma", "filter", "sensor", "light", "stm32"],
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src"
+  }
+}
