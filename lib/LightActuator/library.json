@@ -1,0 +1,10 @@
+{
+  "name": "LightActuator",
+  "version": "1.0.0",
+  "description": "Platform-independent ON/OFF open-loop Light Actuator control library in pure C (decoupled from STM32 HAL via hardware interface callbacks).",
+  "keywords": ["actuator", "light", "open-loop", "on-off", "embedded", "hal-independent"],
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src"
+  }
+}
